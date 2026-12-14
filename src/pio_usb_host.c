@@ -651,6 +651,13 @@ bool pio_usb_host_endpoint_open(uint8_t root_idx, uint8_t device_address,
   if (NULL != _find_ep(root_idx, device_address, d->epaddr)) {
     return true; // already opened
   }
+#if PIO_USB_HOST_ISOCHRONOUS
+  // Isochronous transfers are full speed only (USB 2.0 5.6.4)
+  if ((d->attr & 0x03) == EP_ATTR_ISOCHRONOUS &&
+      (need_pre || !PIO_USB_ROOT_PORT(root_idx)->is_fullspeed)) {
+    return false;
+  }
+#endif
   for (int ep_pool_idx = 0; ep_pool_idx < PIO_USB_EP_POOL_CNT; ep_pool_idx++) {
     endpoint_t *ep = PIO_USB_ENDPOINT(ep_pool_idx);
     // ep size is used as valid indicator
