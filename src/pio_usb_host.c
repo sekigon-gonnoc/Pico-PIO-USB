@@ -848,12 +848,9 @@ static int __no_inline_not_in_flash_func(usb_in_transaction)(pio_port_t *pp,
 #endif
   if (is_iso) {
     // Every isochronous packet completes the transfer, even a full one, so
-    // the caller sees packet boundaries. A bad or missing packet is not retried.
-    if (receive_len >= 0) {
-      uint16_t const room = ep->total_len - ep->actual_len;
-      if (receive_len > room) {
-        receive_len = room;
-      }
+    // the caller sees packet boundaries. A bad or missing packet, or one
+    // larger than the buffer, fails the transfer and is not retried.
+    if (receive_len >= 0 && receive_len <= ep->total_len - ep->actual_len) {
       memcpy(ep->app_buf, &pp->usb_rx_buffer[2], receive_len);
       ep->actual_len += receive_len;
       pio_usb_ll_transfer_complete(ep, PIO_USB_INTS_ENDPOINT_COMPLETE_BITS);
