@@ -423,11 +423,6 @@ static void __no_inline_not_in_flash_func(iso_ring_receive)(endpoint_t *ep, int 
     }
     if (rec_len > ep->total_len) {
       iso_ring_drop_oldest(); // can never fit
-      if (ep->total_len < 2) {
-        // Not even the marker fits: keep the gap for a later transfer
-        iso_ring_lost = true;
-        iso_ring_marked = false;
-      }
       continue;
     }
     if (ep->actual_len + rec_len > ep->total_len) {
@@ -611,16 +606,6 @@ void pio_usb_host_port_reset_end(uint8_t root_idx) {
   root->suspended = false;
 }
 
-#if PIO_USB_ISO_RING_SIZE
-static void iso_ring_stop_device(uint8_t root_idx, uint8_t device_address) {
-  uint32_t const save = spin_lock_blocking(iso_ring_lock);
-  if (iso_ring_ep && iso_ring_ep->root_idx == root_idx && iso_ring_ep->dev_addr == device_address) {
-    iso_ring_ep = NULL;
-  }
-  spin_unlock(iso_ring_lock, save);
-}
-#endif
-
 void pio_usb_host_close_device(uint8_t root_idx, uint8_t device_address) {
   for (int ep_pool_idx = 0; ep_pool_idx < PIO_USB_EP_POOL_CNT; ep_pool_idx++) {
     endpoint_t *ep = PIO_USB_ENDPOINT(ep_pool_idx);
@@ -631,7 +616,11 @@ void pio_usb_host_close_device(uint8_t root_idx, uint8_t device_address) {
     }
   }
 #if PIO_USB_ISO_RING_SIZE
-  iso_ring_stop_device(root_idx, device_address);
+  uint32_t const save = spin_lock_blocking(iso_ring_lock);
+  if (iso_ring_ep && iso_ring_ep->root_idx == root_idx && iso_ring_ep->dev_addr == device_address) {
+    iso_ring_ep = NULL;
+  }
+  spin_unlock(iso_ring_lock, save);
 #endif
 }
 
@@ -827,15 +816,6 @@ static int __no_inline_not_in_flash_func(usb_in_transaction)(pio_port_t *pp,
                         ? pio_usb_bus_receive_fs_packet_and_ack(pp, PIO_USB_ROOT_PORT(ep->root_idx))
                         : pio_usb_bus_receive_packet_and_handshake(pp, is_iso ? 0 : USB_PID_ACK);
   uint8_t const receive_pid = pp->usb_rx_buffer[1];
-
-  if (is_iso && receive_len > 0) {
-    // Clamp to what usb_rx_buffer holds. A non-compliant or malicious device
-    // could otherwise report a receive_len larger than the buffer, causing an
-    // out-of-bounds memcpy.
-    if ((uint16_t)receive_len > sizeof(pp->usb_rx_buffer) - 4) {
-      receive_len = sizeof(pp->usb_rx_buffer) - 4;
-    }
-  }
 
 #if PIO_USB_ISO_RING_SIZE
   if (is_iso) {
