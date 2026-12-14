@@ -49,10 +49,10 @@
 // its buffer. The application walks the records in the completion callback
 // and queues the next transfer. The host stops polling after 32 frames
 // without a response and fails the pending transfer; queuing the next
-// transfer restarts polling. It also fails the pending transfer when
-// SET_INTERFACE is sent to the device. Typing 'p' in the terminal pauses and
-// resumes the stream with SET_INTERFACE. The example stops polling before
-// pausing.
+// transfer restarts polling. Closing the endpoint stops polling and frees
+// the ring for another endpoint. Typing 'p' in the terminal pauses and
+// resumes the stream with SET_INTERFACE. The example closes the endpoint
+// before pausing and opens it again on resume.
 //
 // PIO_USB_HOST_ISOCHRONOUS=1 with PIO_USB_ISO_RING_SIZE=0: every frame
 // completes the queued transfer with one packet (possibly empty) or an
@@ -62,6 +62,9 @@
 //
 // For TinyUSB roothub port0 is native usb controller, roothub port1 is
 // pico-pio-usb.
+//
+// Needs TinyUSB 0.19.0 or newer for tuh_edpt_close(). The TinyUSB bundled
+// with pico-sdk may be older; update its lib/tinyusb if the link fails.
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -149,6 +152,7 @@ static volatile bool pause_request; // core0 -> core1: toggle pause
 static bool paused;
 static bool xfer_pending;
 static bool ep_opened;
+static bool mic_new; // reset statistics when the new microphone starts
 
 // Messages from core1 (host) to core0 (printing). Only constant strings are
 // queued, so a full queue just drops the newest message.
@@ -576,10 +580,11 @@ static void host_request_task(void) {
   }
   if (!paused) {
     paused = true;
-    if (xfer_pending) {
-      tuh_edpt_abort_xfer(mic.daddr, mic.ep_desc.bEndpointAddress);
-      xfer_pending = false;
+    if (ep_opened) {
+      tuh_edpt_close(mic.daddr, mic.ep_desc.bEndpointAddress); // aborts the transfer
+      ep_opened = false;
     }
+    xfer_pending = false;
     post_msg("Paused: polling stopped, SET_INTERFACE alt 0");
     if (!tuh_interface_set(mic.daddr, mic.itf_num, 0, pause_cb, 0)) {
       post_msg("Failed to send SET_INTERFACE");
@@ -602,6 +607,9 @@ static void start_streaming(void) {
       return;
     }
     ep_opened = true;
+  }
+  if (mic_new) {
+    mic_new = false;
     memset(&stats, 0, sizeof(stats));
     stats.min_pkt = 0xffff;
     mic_info_pending = true;
@@ -679,6 +687,7 @@ static void config_desc_cb(tuh_xfer_t *xfer) {
   }
   found.daddr = xfer->daddr;
   mic = found;
+  mic_new = true;
 
   // Alternate setting 0 carries no endpoint; select the streaming one.
   if (!tuh_interface_set(mic.daddr, mic.itf_num, mic.itf_alt, set_interface_cb, 0)) {

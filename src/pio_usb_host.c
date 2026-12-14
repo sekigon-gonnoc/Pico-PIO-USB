@@ -704,12 +704,6 @@ bool pio_usb_host_send_setup(uint8_t root_idx, uint8_t device_address,
   ep->data_id = USB_PID_SETUP;
   ep->is_tx = true;
 
-#if PIO_USB_ISO_RING_SIZE
-  if ((setup_packet[0] & 0x60) == 0 && (setup_packet[1] == 9 || setup_packet[1] == 11)) {
-    iso_ring_stop_device(root_idx, device_address);
-  }
-#endif
-
   return pio_usb_ll_transfer_start(ep, (uint8_t *)setup_packet, 8);
 }
 
