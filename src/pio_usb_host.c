@@ -733,9 +733,14 @@ bool pio_usb_host_endpoint_transfer(uint8_t root_idx, uint8_t device_address,
 #if PIO_USB_ISO_RING_SIZE
   if ((ep->attr & 0x03) == EP_ATTR_ISOCHRONOUS && !ep->is_tx) {
     uint32_t const save = spin_lock_blocking(iso_ring_lock);
+    // A buffer shorter than a record never completes. Another endpoint
+    // keeps the ring until it is closed or stops.
+    if (buflen < 2 || ep->has_transfer || (iso_ring_ep && iso_ring_ep != ep)) {
+      spin_unlock(iso_ring_lock, save);
+      return false;
+    }
     if (ep != iso_ring_ep) {
-      // Start receiving this endpoint's packets every frame. Only one
-      // isochronous IN endpoint at a time uses the ring.
+      // Start receiving this endpoint's packets every frame
       iso_ring_head = 0;
       iso_ring_count = 0;
       iso_ring_lost = false;
