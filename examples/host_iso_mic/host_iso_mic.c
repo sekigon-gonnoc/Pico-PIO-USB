@@ -121,6 +121,8 @@
 
 typedef struct {
   uint8_t daddr; // 0 while no microphone is streaming
+  uint16_t vid;
+  uint16_t pid;
   uint8_t itf_num;
   uint8_t itf_alt;
   uint16_t format_tag;
@@ -152,7 +154,21 @@ static volatile bool pause_request; // core0 -> core1: toggle pause
 static bool paused;
 static bool xfer_pending;
 static bool ep_opened;
+static bool starting; // SET_INTERFACE (and sampling frequency) sent, not yet streaming
 static bool mic_new; // reset statistics when the new microphone starts
+
+// core1: give up on the microphone, releasing its endpoint so a later one can
+// open it again
+static void mic_stop(void) {
+  if (ep_opened) {
+    tuh_edpt_close(mic.daddr, mic.ep_desc.bEndpointAddress);
+    ep_opened = false;
+  }
+  xfer_pending = false;
+  paused = false;
+  starting = false;
+  mic.daddr = 0;
+}
 
 // Messages from core1 (host) to core0 (printing). Only constant strings are
 // queued, so a full queue just drops the newest message.
@@ -274,8 +290,8 @@ static void cdc_printf(const char *fmt, ...) {
   int count = vsnprintf(tempbuf, sizeof(tempbuf), fmt, args);
   va_end(args);
   if (count > 0) {
-    if (count > (int)sizeof(tempbuf)) {
-      count = sizeof(tempbuf);
+    if (count >= (int)sizeof(tempbuf)) {
+      count = sizeof(tempbuf) - 1; // vsnprintf truncated it
     }
     tud_cdc_write(tempbuf, count);
   }
@@ -313,10 +329,8 @@ static void print_task(void) {
 
   if (mic_info_pending) {
     mic_info_pending = false;
-    uint16_t vid = 0, pid = 0;
-    tuh_vid_pid_get(mic.daddr, &vid, &pid);
     cdc_printf("[%04x:%04x][%u] streaming interface %u alt %u, endpoint 0x%02x, max packet %u\r\n",
-               vid, pid, mic.daddr, mic.itf_num, mic.itf_alt,
+               mic.vid, mic.pid, mic.daddr, mic.itf_num, mic.itf_alt,
                mic.ep_desc.bEndpointAddress, tu_edpt_packet_size(&mic.ep_desc));
     cdc_printf("  format tag %u, %u channel(s), %u bytes/sample, %u bits, %lu Hz%s\r\n",
                mic.format_tag, mic.channels, mic.subframe_size, mic.bit_resolution,
@@ -407,6 +421,7 @@ static bool find_microphone(uint8_t const *desc, uint16_t total_len, mic_info_t 
       tusb_desc_interface_t const *itf = (tusb_desc_interface_t const *)p;
       in_streaming_itf = (itf->bInterfaceClass == TUSB_CLASS_AUDIO) &&
                          (itf->bInterfaceSubClass == UAC1_SUBCLASS_AUDIOSTREAMING) &&
+                         (itf->bInterfaceProtocol == 0) && // UAC1; UAC2 is 0x20
                          (itf->bAlternateSetting != 0);
       memset(&cand, 0, sizeof(cand));
       cand.itf_num = itf->bInterfaceNumber;
@@ -424,11 +439,11 @@ static bool find_microphone(uint8_t const *desc, uint16_t total_len, mic_info_t 
       if (len >= 11) {
         cand.sample_rate = (uint32_t)(p[8] | (p[9] << 8) | (p[10] << 16));
       }
-    } else if (in_streaming_itf && !have_ep && type == TUSB_DESC_ENDPOINT &&
-               len >= sizeof(tusb_desc_endpoint_t)) {
+    } else if (in_streaming_itf && !have_ep && type == TUSB_DESC_ENDPOINT && len >= 9) {
       tusb_desc_endpoint_t const *ep = (tusb_desc_endpoint_t const *)p;
       if (tu_edpt_dir(ep->bEndpointAddress) == TUSB_DIR_IN &&
-          ep->bmAttributes.xfer == TUSB_XFER_ISOCHRONOUS) {
+          ep->bmAttributes.xfer == TUSB_XFER_ISOCHRONOUS &&
+          p[7] == 0) { // bRefresh: 0 for data, 1..9 for synch endpoints (UAC1 4.6.1.1, 4.6.2.1)
         memcpy(&cand.ep_desc, p, sizeof(tusb_desc_endpoint_t));
         have_ep = true;
       }
@@ -556,7 +571,7 @@ static void queue_iso_transfer(void) {
   if (!tuh_edpt_xfer(&xfer)) {
     xfer_pending = false;
     post_msg("Failed to queue isochronous transfer");
-    mic.daddr = 0;
+    mic_stop();
   }
 }
 
@@ -571,8 +586,8 @@ static void set_interface_cb(tuh_xfer_t *xfer);
 // core1: pause or resume the device with SET_INTERFACE. Polling stops
 // before the interface is switched.
 static void host_request_task(void) {
-  if (!pause_request) {
-    return;
+  if (!pause_request || starting) {
+    return; // a request waits until a pending start has finished
   }
   pause_request = false;
   if (!mic.daddr) {
@@ -591,7 +606,9 @@ static void host_request_task(void) {
     }
   } else {
     post_msg("Resuming: SET_INTERFACE streaming alt, sampling frequency, polling");
-    if (!tuh_interface_set(mic.daddr, mic.itf_num, mic.itf_alt, set_interface_cb, 0)) {
+    if (tuh_interface_set(mic.daddr, mic.itf_num, mic.itf_alt, set_interface_cb, 0)) {
+      starting = true;
+    } else {
       post_msg("Failed to send SET_INTERFACE");
     }
   }
@@ -603,7 +620,7 @@ static void start_streaming(void) {
   if (!ep_opened) {
     if (!tuh_edpt_open(mic.daddr, &mic.ep_desc)) {
       post_msg("Failed to open isochronous endpoint");
-      mic.daddr = 0;
+      mic_stop();
       return;
     }
     ep_opened = true;
@@ -615,6 +632,7 @@ static void start_streaming(void) {
     mic_info_pending = true;
   }
   paused = false;
+  starting = false;
 
   // The first transfer starts per-frame polling of the endpoint
   if (!xfer_pending) {
@@ -623,6 +641,9 @@ static void start_streaming(void) {
 }
 
 static void set_sample_rate_cb(tuh_xfer_t *xfer) {
+  if (xfer->daddr != mic.daddr) {
+    return; // the microphone was given up meanwhile
+  }
   if (xfer->result != XFER_RESULT_SUCCESS) {
     post_msg("Warning: SET_CUR sampling frequency failed, streaming anyway");
   }
@@ -630,9 +651,12 @@ static void set_sample_rate_cb(tuh_xfer_t *xfer) {
 }
 
 static void set_interface_cb(tuh_xfer_t *xfer) {
+  if (xfer->daddr != mic.daddr) {
+    return; // the microphone was given up meanwhile
+  }
   if (xfer->result != XFER_RESULT_SUCCESS) {
     post_msg("SET_INTERFACE failed");
-    mic.daddr = 0;
+    mic_stop();
     return;
   }
 
@@ -673,11 +697,19 @@ static void config_desc_cb(tuh_xfer_t *xfer) {
     post_msg("Failed to get configuration descriptor");
     return;
   }
+  if (mic.daddr) {
+    return; // another microphone was found first
+  }
 
+  // Parse only what this transfer returned, truncated to the buffer
+  uint32_t total_len = xfer->actual_len;
+  if (total_len < sizeof(tusb_desc_configuration_t)) {
+    post_msg("Configuration descriptor too short");
+    return;
+  }
   tusb_desc_configuration_t const *cfg = (tusb_desc_configuration_t const *)cfg_desc_buf;
-  uint16_t total_len = tu_le16toh(cfg->wTotalLength);
-  if (total_len > sizeof(cfg_desc_buf)) {
-    total_len = sizeof(cfg_desc_buf); // truncated: parse what we have
+  if (total_len > tu_le16toh(cfg->wTotalLength)) {
+    total_len = tu_le16toh(cfg->wTotalLength);
   }
 
   mic_info_t found;
@@ -686,13 +718,16 @@ static void config_desc_cb(tuh_xfer_t *xfer) {
     return;
   }
   found.daddr = xfer->daddr;
+  tuh_vid_pid_get(xfer->daddr, &found.vid, &found.pid);
   mic = found;
   mic_new = true;
 
   // Alternate setting 0 carries no endpoint; select the streaming one.
-  if (!tuh_interface_set(mic.daddr, mic.itf_num, mic.itf_alt, set_interface_cb, 0)) {
+  if (tuh_interface_set(mic.daddr, mic.itf_num, mic.itf_alt, set_interface_cb, 0)) {
+    starting = true;
+  } else {
     post_msg("Failed to send SET_INTERFACE");
-    mic.daddr = 0;
+    mic_stop();
   }
 }
 
