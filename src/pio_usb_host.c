@@ -300,8 +300,14 @@ static bool iso_ring_lost;
 static bool iso_ring_marked; // last record written is a lost marker, or none written yet
 static uint8_t iso_ring_silent; // consecutive frames without a response
 
+// Wraps an index below twice the ring size. A modulo would call the flash
+// resident divider on RP2040 when the size is not a power of two.
+static __always_inline uint32_t iso_ring_wrap(uint32_t idx) {
+  return idx >= PIO_USB_ISO_RING_SIZE ? idx - PIO_USB_ISO_RING_SIZE : idx;
+}
+
 static void __no_inline_not_in_flash_func(iso_ring_copy_in)(uint8_t const *src, uint32_t len) {
-  uint32_t const tail = (iso_ring_head + iso_ring_count) % PIO_USB_ISO_RING_SIZE;
+  uint32_t const tail = iso_ring_wrap(iso_ring_head + iso_ring_count);
   uint32_t first = PIO_USB_ISO_RING_SIZE - tail;
   if (first > len) {
     first = len;
@@ -320,7 +326,7 @@ static void __no_inline_not_in_flash_func(iso_ring_copy_out)(uint8_t *dst, uint3
     memcpy(dst, &iso_ring[iso_ring_head], first);
     memcpy(dst + first, iso_ring, len - first);
   }
-  iso_ring_head = (iso_ring_head + len) % PIO_USB_ISO_RING_SIZE;
+  iso_ring_head = iso_ring_wrap(iso_ring_head + len);
   iso_ring_count -= len;
 }
 
@@ -341,7 +347,7 @@ static bool __no_inline_not_in_flash_func(iso_ring_check_len)(uint32_t len) {
 // marker (0xffff) is a record of just its two header bytes.
 static uint32_t __no_inline_not_in_flash_func(iso_ring_head_len)(void) {
   uint16_t const value = iso_ring[iso_ring_head] |
-                         (iso_ring[(iso_ring_head + 1) % PIO_USB_ISO_RING_SIZE] << 8);
+                         (iso_ring[iso_ring_wrap(iso_ring_head + 1)] << 8);
   return value == 0xffff ? 2 : value + 2u;
 }
 
@@ -363,10 +369,10 @@ static void __no_inline_not_in_flash_func(iso_ring_drop_oldest)(void) {
     }
   }
   iso_ring_copy_out(NULL, iso_ring_head_len());
-  iso_ring_head = (iso_ring_head + PIO_USB_ISO_RING_SIZE - 2) % PIO_USB_ISO_RING_SIZE;
+  iso_ring_head = iso_ring_wrap(iso_ring_head + PIO_USB_ISO_RING_SIZE - 2);
   iso_ring_count += 2;
   iso_ring[iso_ring_head] = 0xff;
-  iso_ring[(iso_ring_head + 1) % PIO_USB_ISO_RING_SIZE] = 0xff;
+  iso_ring[iso_ring_wrap(iso_ring_head + 1)] = 0xff;
 }
 
 static void __no_inline_not_in_flash_func(iso_ring_receive)(endpoint_t *ep, int len,
