@@ -289,6 +289,9 @@ static int usb_in_transaction(pio_port_t *pp, endpoint_t *ep);
 static int usb_out_transaction(pio_port_t *pp, endpoint_t *ep);
 
 #if PIO_USB_ISO_RING_SIZE
+// Dropping records can only make room for a packet that fits an empty ring
+static_assert(PIO_USB_ISO_RING_SIZE >= PIO_USB_RX_BUFFER_SIZE - 4 + 2,
+              "PIO_USB_ISO_RING_SIZE must hold the largest packet plus its 2-byte header");
 static endpoint_t *iso_ring_ep;
 static uint8_t iso_ring[PIO_USB_ISO_RING_SIZE];
 static uint32_t iso_ring_head;
