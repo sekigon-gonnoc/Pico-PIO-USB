@@ -647,9 +647,10 @@ bool pio_usb_host_endpoint_open(uint8_t root_idx, uint8_t device_address,
     return true; // already opened
   }
 #if PIO_USB_HOST_ISOCHRONOUS
-  // Isochronous transfers are full speed only (USB 2.0 5.6.4)
+  // Isochronous transfers are full speed only (USB 2.0 5.6.4). OUT would
+  // take the bulk path, whose TX buffer holds only PIO_USB_EP_SIZE bytes.
   if ((d->attr & 0x03) == EP_ATTR_ISOCHRONOUS &&
-      (need_pre || !PIO_USB_ROOT_PORT(root_idx)->is_fullspeed)) {
+      (!(d->epaddr & EP_IN) || need_pre || !PIO_USB_ROOT_PORT(root_idx)->is_fullspeed)) {
     return false;
   }
 #endif
