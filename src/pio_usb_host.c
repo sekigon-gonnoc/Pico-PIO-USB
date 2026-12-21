@@ -300,8 +300,14 @@ static bool iso_ring_lost;
 static bool iso_ring_marked; // last record written is a lost marker, or none written yet
 static uint8_t iso_ring_silent; // consecutive frames without a response
 
+// Wraps an index below twice the ring size. A modulo would call the flash
+// resident divider on RP2040 when the size is not a power of two.
+static __always_inline uint32_t iso_ring_wrap(uint32_t idx) {
+  return idx >= PIO_USB_ISO_RING_SIZE ? idx - PIO_USB_ISO_RING_SIZE : idx;
+}
+
 static void __no_inline_not_in_flash_func(iso_ring_copy_in)(uint8_t const *src, uint32_t len) {
-  uint32_t const tail = (iso_ring_head + iso_ring_count) % PIO_USB_ISO_RING_SIZE;
+  uint32_t const tail = iso_ring_wrap(iso_ring_head + iso_ring_count);
   uint32_t first = PIO_USB_ISO_RING_SIZE - tail;
   if (first > len) {
     first = len;
@@ -320,7 +326,7 @@ static void __no_inline_not_in_flash_func(iso_ring_copy_out)(uint8_t *dst, uint3
     memcpy(dst, &iso_ring[iso_ring_head], first);
     memcpy(dst + first, iso_ring, len - first);
   }
-  iso_ring_head = (iso_ring_head + len) % PIO_USB_ISO_RING_SIZE;
+  iso_ring_head = iso_ring_wrap(iso_ring_head + len);
   iso_ring_count -= len;
 }
 
@@ -341,7 +347,7 @@ static bool __no_inline_not_in_flash_func(iso_ring_check_len)(uint32_t len) {
 // marker (0xffff) is a record of just its two header bytes.
 static uint32_t __no_inline_not_in_flash_func(iso_ring_head_len)(void) {
   uint16_t const value = iso_ring[iso_ring_head] |
-                         (iso_ring[(iso_ring_head + 1) % PIO_USB_ISO_RING_SIZE] << 8);
+                         (iso_ring[iso_ring_wrap(iso_ring_head + 1)] << 8);
   return value == 0xffff ? 2 : value + 2u;
 }
 
@@ -363,10 +369,10 @@ static void __no_inline_not_in_flash_func(iso_ring_drop_oldest)(void) {
     }
   }
   iso_ring_copy_out(NULL, iso_ring_head_len());
-  iso_ring_head = (iso_ring_head + PIO_USB_ISO_RING_SIZE - 2) % PIO_USB_ISO_RING_SIZE;
+  iso_ring_head = iso_ring_wrap(iso_ring_head + PIO_USB_ISO_RING_SIZE - 2);
   iso_ring_count += 2;
   iso_ring[iso_ring_head] = 0xff;
-  iso_ring[(iso_ring_head + 1) % PIO_USB_ISO_RING_SIZE] = 0xff;
+  iso_ring[iso_ring_wrap(iso_ring_head + 1)] = 0xff;
 }
 
 static void __no_inline_not_in_flash_func(iso_ring_receive)(endpoint_t *ep, int len,
@@ -417,11 +423,6 @@ static void __no_inline_not_in_flash_func(iso_ring_receive)(endpoint_t *ep, int 
     }
     if (rec_len > ep->total_len) {
       iso_ring_drop_oldest(); // can never fit
-      if (ep->total_len < 2) {
-        // Not even the marker fits: keep the gap for a later transfer
-        iso_ring_lost = true;
-        iso_ring_marked = false;
-      }
       continue;
     }
     if (ep->actual_len + rec_len > ep->total_len) {
@@ -605,16 +606,6 @@ void pio_usb_host_port_reset_end(uint8_t root_idx) {
   root->suspended = false;
 }
 
-#if PIO_USB_ISO_RING_SIZE
-static void iso_ring_stop_device(uint8_t root_idx, uint8_t device_address) {
-  uint32_t const save = spin_lock_blocking(iso_ring_lock);
-  if (iso_ring_ep && iso_ring_ep->root_idx == root_idx && iso_ring_ep->dev_addr == device_address) {
-    iso_ring_ep = NULL;
-  }
-  spin_unlock(iso_ring_lock, save);
-}
-#endif
-
 void pio_usb_host_close_device(uint8_t root_idx, uint8_t device_address) {
   for (int ep_pool_idx = 0; ep_pool_idx < PIO_USB_EP_POOL_CNT; ep_pool_idx++) {
     endpoint_t *ep = PIO_USB_ENDPOINT(ep_pool_idx);
@@ -625,7 +616,11 @@ void pio_usb_host_close_device(uint8_t root_idx, uint8_t device_address) {
     }
   }
 #if PIO_USB_ISO_RING_SIZE
-  iso_ring_stop_device(root_idx, device_address);
+  uint32_t const save = spin_lock_blocking(iso_ring_lock);
+  if (iso_ring_ep && iso_ring_ep->root_idx == root_idx && iso_ring_ep->dev_addr == device_address) {
+    iso_ring_ep = NULL;
+  }
+  spin_unlock(iso_ring_lock, save);
 #endif
 }
 
@@ -651,6 +646,14 @@ bool pio_usb_host_endpoint_open(uint8_t root_idx, uint8_t device_address,
   if (NULL != _find_ep(root_idx, device_address, d->epaddr)) {
     return true; // already opened
   }
+#if PIO_USB_HOST_ISOCHRONOUS
+  // Isochronous transfers are full speed only (USB 2.0 5.6.4). OUT would
+  // take the bulk path, whose TX buffer holds only PIO_USB_EP_SIZE bytes.
+  if ((d->attr & 0x03) == EP_ATTR_ISOCHRONOUS &&
+      (!(d->epaddr & EP_IN) || need_pre || !PIO_USB_ROOT_PORT(root_idx)->is_fullspeed)) {
+    return false;
+  }
+#endif
   for (int ep_pool_idx = 0; ep_pool_idx < PIO_USB_EP_POOL_CNT; ep_pool_idx++) {
     endpoint_t *ep = PIO_USB_ENDPOINT(ep_pool_idx);
     // ep size is used as valid indicator
@@ -697,12 +700,6 @@ bool pio_usb_host_send_setup(uint8_t root_idx, uint8_t device_address,
   ep->data_id = USB_PID_SETUP;
   ep->is_tx = true;
 
-#if PIO_USB_ISO_RING_SIZE
-  if ((setup_packet[0] & 0x60) == 0 && (setup_packet[1] == 9 || setup_packet[1] == 11)) {
-    iso_ring_stop_device(root_idx, device_address);
-  }
-#endif
-
   return pio_usb_ll_transfer_start(ep, (uint8_t *)setup_packet, 8);
 }
 
@@ -726,9 +723,14 @@ bool pio_usb_host_endpoint_transfer(uint8_t root_idx, uint8_t device_address,
 #if PIO_USB_ISO_RING_SIZE
   if ((ep->attr & 0x03) == EP_ATTR_ISOCHRONOUS && !ep->is_tx) {
     uint32_t const save = spin_lock_blocking(iso_ring_lock);
+    // A buffer shorter than a record never completes. Another endpoint
+    // keeps the ring until it is closed or stops.
+    if (buflen < 2 || ep->has_transfer || (iso_ring_ep && iso_ring_ep != ep)) {
+      spin_unlock(iso_ring_lock, save);
+      return false;
+    }
     if (ep != iso_ring_ep) {
-      // Start receiving this endpoint's packets every frame. Only one
-      // isochronous IN endpoint at a time uses the ring.
+      // Start receiving this endpoint's packets every frame
       iso_ring_head = 0;
       iso_ring_count = 0;
       iso_ring_lost = false;
@@ -816,15 +818,6 @@ static int __no_inline_not_in_flash_func(usb_in_transaction)(pio_port_t *pp,
                         : pio_usb_bus_receive_packet_and_handshake(pp, is_iso ? 0 : USB_PID_ACK);
   uint8_t const receive_pid = pp->usb_rx_buffer[1];
 
-  if (is_iso && receive_len > 0) {
-    // Clamp to what usb_rx_buffer holds. A non-compliant or malicious device
-    // could otherwise report a receive_len larger than the buffer, causing an
-    // out-of-bounds memcpy.
-    if ((uint16_t)receive_len > sizeof(pp->usb_rx_buffer) - 4) {
-      receive_len = sizeof(pp->usb_rx_buffer) - 4;
-    }
-  }
-
 #if PIO_USB_ISO_RING_SIZE
   if (is_iso) {
     uint32_t const save = spin_lock_blocking(iso_ring_lock);
@@ -836,12 +829,9 @@ static int __no_inline_not_in_flash_func(usb_in_transaction)(pio_port_t *pp,
 #endif
   if (is_iso) {
     // Every isochronous packet completes the transfer, even a full one, so
-    // the caller sees packet boundaries. A bad or missing packet is not retried.
-    if (receive_len >= 0) {
-      uint16_t const room = ep->total_len - ep->actual_len;
-      if (receive_len > room) {
-        receive_len = room;
-      }
+    // the caller sees packet boundaries. A bad or missing packet, or one
+    // larger than the buffer, fails the transfer and is not retried.
+    if (receive_len >= 0 && receive_len <= ep->total_len - ep->actual_len) {
       memcpy(ep->app_buf, &pp->usb_rx_buffer[2], receive_len);
       ep->actual_len += receive_len;
       pio_usb_ll_transfer_complete(ep, PIO_USB_INTS_ENDPOINT_COMPLETE_BITS);
