@@ -645,15 +645,15 @@ void __no_inline_not_in_flash_func(pio_usb_ll_configure_endpoint)(
 }
 
 // Encode transfer data to 2bit sequence represents TX PIO instruction address
-uint8_t __no_inline_not_in_flash_func(pio_usb_ll_encode_tx_data)(
-    uint8_t const *buffer, uint8_t buffer_len, uint8_t *encoded_data) {
+uint16_t __no_inline_not_in_flash_func(pio_usb_ll_encode_tx_data)(
+    uint8_t const *buffer, uint16_t buffer_len, uint8_t *encoded_data) {
   uint16_t bit_idx = 0;
   int current_state = 1;
   int bit_stuffing = 6;
   for (int idx = 0; idx < buffer_len; idx++) {
     uint8_t data_byte = buffer[idx];
     for (int b = 0; b < 8; b++) {
-      uint8_t byte_idx = bit_idx >> 2;
+      uint16_t byte_idx = bit_idx >> 2;
       encoded_data[byte_idx] <<= 2;
       if (data_byte & (1 << b)) {
         if (current_state) {
@@ -692,7 +692,7 @@ uint8_t __no_inline_not_in_flash_func(pio_usb_ll_encode_tx_data)(
     }
   }
 
-  uint8_t byte_idx = bit_idx >> 2;
+  uint16_t byte_idx = bit_idx >> 2;
   encoded_data[byte_idx] <<= 2;
   encoded_data[byte_idx] |= PIO_USB_TX_ENCODED_DATA_SE0;
   bit_idx++;
@@ -716,7 +716,7 @@ uint8_t __no_inline_not_in_flash_func(pio_usb_ll_encode_tx_data)(
 
 static inline __force_inline void prepare_tx_data(endpoint_t *ep) {
   uint16_t const xact_len = pio_usb_ll_get_transaction_len(ep);
-  uint8_t buffer[PIO_USB_EP_SIZE + 4];
+  uint8_t buffer[PIO_USB_TX_MAX_PACKET_SIZE + 4];
   buffer[0] = USB_SYNC;
   buffer[1] = (ep->data_id == 1) ? USB_PID_DATA1
                                  : USB_PID_DATA0; // USB_PID_SETUP also DATA0

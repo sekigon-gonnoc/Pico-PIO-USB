@@ -18,6 +18,13 @@ https://user-images.githubusercontent.com/43873124/146642806-bdf34af6-4342-4a95-
 |Multi port|✔|
 |FS Device|✔|
 
+## Full-speed isochronous host transfers
+
+Build with `PIO_USB_HOST_ISOCHRONOUS=1` to enable packet-mode audio transfers.
+OUT endpoints must use a one-frame polling interval and accept packets of at
+most 256 bytes. Submit at most one packet per transfer. OUT uses DATA0 and
+completes after transmission because the device does not send a handshake.
+
 ## Examples
 
 - [host_hid_to_device_cdc.c](examples/host_hid_to_device_cdc/host_hid_to_device_cdc.c) which print mouse/keyboard report from host port to device port's cdc. TinyUSB is used to manage both device (native usb) and host (pio usb) stack.

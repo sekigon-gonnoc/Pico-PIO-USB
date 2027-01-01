@@ -646,14 +646,21 @@ bool pio_usb_host_endpoint_open(uint8_t root_idx, uint8_t device_address,
   if (NULL != _find_ep(root_idx, device_address, d->epaddr)) {
     return true; // already opened
   }
+  if ((d->attr & 0x03) == EP_ATTR_ISOCHRONOUS) {
 #if PIO_USB_HOST_ISOCHRONOUS
-  // Isochronous transfers are full speed only (USB 2.0 5.6.4). OUT would
-  // take the bulk path, whose TX buffer holds only PIO_USB_EP_SIZE bytes.
-  if ((d->attr & 0x03) == EP_ATTR_ISOCHRONOUS &&
-      (!(d->epaddr & EP_IN) || need_pre || !PIO_USB_ROOT_PORT(root_idx)->is_fullspeed)) {
+    if (need_pre || !PIO_USB_ROOT_PORT(root_idx)->is_fullspeed) {
+      return false;
+    }
+    // The host schedules OUT once per USB frame.
+    const uint16_t packet_size = d->max_size[0] | (d->max_size[1] << 8);
+    if (!(d->epaddr & EP_IN) &&
+        (d->interval != 1 || packet_size == 0 || packet_size > PIO_USB_TX_MAX_PACKET_SIZE)) {
+      return false;
+    }
+#else
     return false;
-  }
 #endif
+  }
   for (int ep_pool_idx = 0; ep_pool_idx < PIO_USB_EP_POOL_CNT; ep_pool_idx++) {
     endpoint_t *ep = PIO_USB_ENDPOINT(ep_pool_idx);
     // ep size is used as valid indicator
@@ -719,6 +726,12 @@ bool pio_usb_host_endpoint_transfer(uint8_t root_idx, uint8_t device_address,
     ep->is_tx = ep_address == 0;
     ep->data_id = 1; // data and status always start with DATA1
   }
+
+#if PIO_USB_HOST_ISOCHRONOUS
+  if ((ep->attr & 0x03) == EP_ATTR_ISOCHRONOUS && ep->is_tx && buflen > ep->size) {
+    return false; // One transfer is one packet.
+  }
+#endif
 
 #if PIO_USB_ISO_RING_SIZE
   if ((ep->attr & 0x03) == EP_ATTR_ISOCHRONOUS && !ep->is_tx) {
@@ -889,6 +902,16 @@ static int __no_inline_not_in_flash_func(usb_out_transaction)(pio_port_t *pp,
 
   park_receiver(pp);
   pio_usb_bus_send_token(pp, USB_PID_OUT, ep->dev_addr, ep->ep_num);
+
+#if PIO_USB_HOST_ISOCHRONOUS
+  if ((ep->attr & 0x03) == EP_ATTR_ISOCHRONOUS) {
+    // A full-speed isochronous OUT transaction uses DATA0 and no handshake.
+    pio_usb_bus_usb_transfer(pp, ep->buffer, ep->encoded_data_len);
+    ep->actual_len = xact_len;
+    pio_usb_ll_transfer_complete(ep, PIO_USB_INTS_ENDPOINT_COMPLETE_BITS);
+    return 0;
+  }
+#endif
 
   pio_usb_bus_usb_transfer_arm_rx(pp, ep->buffer, ep->encoded_data_len);
 
