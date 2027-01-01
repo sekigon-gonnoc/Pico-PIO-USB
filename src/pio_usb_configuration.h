@@ -51,7 +51,7 @@ typedef struct {
 
 #define PIO_USB_EP_SIZE 64
 
-// Host support for isochronous IN endpoints (full speed only, no OUT).
+// Host support for full-speed isochronous endpoints.
 // With a ring, one endpoint owns it from its first transfer until it is
 // closed or its device stops sending for 32 frames; a transfer on another
 // isochronous IN endpoint meanwhile fails. Transfer buffers should hold a
@@ -64,6 +64,13 @@ typedef struct {
 #endif
 #if PIO_USB_ISO_RING_SIZE && !PIO_USB_HOST_ISOCHRONOUS
 #error "PIO_USB_ISO_RING_SIZE needs PIO_USB_HOST_ISOCHRONOUS"
+#endif
+
+// Cap host playback packets to limit per-endpoint TX buffer growth.
+#if PIO_USB_HOST_ISOCHRONOUS
+#define PIO_USB_TX_MAX_PACKET_SIZE 256
+#else
+#define PIO_USB_TX_MAX_PACKET_SIZE PIO_USB_EP_SIZE
 #endif
 
 // RX packet buffer: SYNC + PID + data + CRC16. Full speed isochronous
